@@ -1,0 +1,260 @@
+# HR Internal Chatbot
+
+Internal Chatbot untuk perusahaan dengan spesifikasi dasar:
+1. Menjawab pertanyaan berdasarkan dokumen internal HR (Kebijakan HR, SOP, FAQ karyawan)
+2. Support dokumen PDF dan Markdown
+3. Estimasi ~200 halaman/dokumen
+4. Bisa memanggil tool untuk mengecek sisa cuti karyawan
+
+Batasan:
+1. Tanpa deploy ke cloud
+2. Tanpa UI - CLI (cukup script sederhana)
+3. Demo di local Environment
+
+Asumsi:
+1. +/- 600 User (100% Aktif)
+2. 5 - 10 query perhari
+3. Availability 8 jam / hari
+4. +/- 3000-6000 total query perhari
+5. Average Trafik 6 - 12 RPM
+6. Peak Trafik 30-60 RPM
+7. Target latency <3s
+8. Asumsi jumlah ~100 dokumen
+9. Dokumen berbahasa indonesia
+10. Dokumen internal sensitif perlu privasi
+11. PDF dokumen dapat di extract tanpa ocr
+12. PDF dokumen tidak mengandung table
+
+---
+
+## 1. Arsitektur
+
+### Diagram High Level
+
+                    +-------------+
+                    |     User    |
+                    +------+------+
+                           |
+                           v
+                    +-------------+
+                    | AI Agent    |
+                    +------+------+
+                           |
+          +----------------+----------------+
+          |                                 |
+          v                                 v
+    +-------------+                  +-------------+
+    | RAG         |                  | MCP Server  |
+    +------+------|                  +------+------+
+           |                                |
+           v                                |
+    +-------------+                         |
+    | Qdrant      |                         |
+    +------+------|                         |
+           |                                |
+           +---------------+----------------+
+                           |
+                           v
+                    +-------------+
+                    | Qwen3-8B    |
+                    | (OpenRouter)|
+                    +------+------+
+                           |
+                           v
+                      +---------+
+                      | Response|
+                      +---------+
+
+### Alur dan Relasi Komponen
+1. Endpoint upload dokumen dan query diekspos melalui REST API dan diuji menggunakan Swagger UI.
+2. AI Agent menentukan apakah pertanyaan membutuhkan pencarian dokumen (RAG), tool (MCP), atau keduanya.
+3. RAG melakukan semantic search ke Qdrant menggunakan embedding BGE-M3.
+4. MCP digunakan untuk mengambil data dinamis seperti sisa cuti.
+5. Context hasil retrieval dan output tool dikirim ke LLM untuk menghasilkan jawaban.
+
+### Agent Decision Flow
+User Question
+      |
+      v
+Perlu Dokumen?
+   |        |
+  Ya      Tidak
+   |         |
+Retrieve     |
+   |         |
+   +---------+
+       |
+Perlu Tool?
+   |       |
+  Ya     Tidak
+   |        |
+Call MCP    |
+   |        |
+   +--------+
+       |
+ Generate Answer
+       |
+    Response
+
+### Justifikasi Arsitektur
+Arsitektur single-agent dipilih karena workflow hanya terdiri dari semantic retrieval, tool calling, dan response generation sehingga belum memerlukan multi-agent orchestration ataupun reasoning yang kompleks.Kompleks reasoning diperlukan ketika workflow membutuhkan beberapa langkah pengambilan keputusan, penggunaan banyak tool, atau koordinasi antar sumber data
+Prototipe berfokus pada pipeline RAG sehingga penyimpanan dokumen asli (object storage/bucket) tidak menjadi bagian dari implementasi.
+Riwayat percakapan diasumsikan dikelola oleh client sehingga tidak menjadi bagian dari implementasi backend.
+Contextual Retrieval belum digunakan karena knowledge base masih berada pada satu domain dengan jumlah dokumen yang relatif kecil sehingga semantic retrieval sudah dianggap memadai.
+
+---
+
+## 2. Technical Decisions
+### 2.1. Teknik Chunking:
+Acuan Spesifikasi:
+1. Estimasi dokumen ±200 halaman/dokumen
+2. Dokumen berupa PDF dan Markdown
+3. Dokumen didominasi teks naratif (kebijakan, SOP, FAQ)
+4. Menggunakan RAG dengan target latency <3 detik
+5. Estimasi total 20.000–40.000 chunk
+
+Justifikasi:
+Target ukuran chunk adalah sekitar 800 token dengan toleransi hingga ±200 token agar pemotongan mengikuti batas paragraf atau kalimat jika memungkinkan.
+tujuannya agar konteks chunk tetap terjaga tetapi tidak terlalu besar untuk di proses llm.
+
+### 2.2. Embedding: BGE-M3
+Acuan Spesifikasi:
+1. Dokumen berbahasa Indonesia
+2. Asumsi Perlu privasi
+3. Estimasi 20.000 - 40.000 chunk
+4. latency rendah
+
+Justifikasi:
+1. Mendukung semantic retrieval untuk dokumen berbahasa Indonesia.
+2. Bisa self hosting untuk menjaga privasi
+3. Size vector sedang untuk mengejar latency yang optimal
+
+### 2.3 Vector Store: Qdrant
+Acuan Spesifikasi:
+1. Estimasi 20.000 - 40.000 chunk
+2. Asumsi perlu privasi
+3. 6-12 RPM average, 30-60 RPM peak
+
+Justifikasi:
+1. Jumlah dokumen cukup besar sehingga butuh persistent vector database agar tidak perlu embedding ulang setiap restart.
+2. Penggunaan internal dan perlu menjaga kerahasiaan data sehingga perlu yang support local deployment.
+3. Dokumen bisa terus bertambah sehingga perlu yang mudah di scale atau migrasi.
+4. Skala RPM dan jumlah chunk tidak membutuhkan solusi distributed.
+5. Knowledge base bersifat document-centric sehingga semantic vector search sudah memadai.
+
+Note: berdasarkan jenis dokumen (Kebijakan HR, SOP, FAQ karyawan) di asumsikan belum di perlukan teknik hibrid dengan keyword search karena tidak ada informasi yang perlu spesifik keyword untuk di query.
+
+### 2.4. Top K implemetation: Top-K Retrieval (Maximum 5 Candidate Chunks) dengan Similarity Threshold 0.7 (Initial Configuration).
+Acuan Teknis: 
+1. Max Model context yang di gunakan adalah 32K tokens (Qwen3-8B-Instruct).
+2. Asumsi System Prompt 400 tokens.
+3. Asumsi User Question 100 tokens.
+4. Asumsi Tool Output 300 tokens.
+5. Asumsi History maksimum 20 turn.
+6. Asumsi Jawaban Final ~500 token.
+
+Justifikasi:
+
+Context Window                = 32.000 token
+
+System Prompt                 =    400 token
+User Question                 =    100 token
+
+Conversation History
+20 Turn
+× (100 User + 300 Assistant)
+= 20 × 400
+= 8.000 token
+
+Tool Output                   =    300 token
+Final Answer                  =    500 token
+------------------------------------------------
+Remaining Context             = 22.700 token
+
+Asumsi 1 chunk yang di retrieval ~ 800-1000 token maka di dapat max chunk yang bisa di jadikan konteks sekitar max 22 chunk. 
+Namun konfigurasi awal menggunakan Top-K = 5 agar context tetap relevan, mengurangi context dilution, dan menjaga latency inferensi. Nilai Top-K akan dievaluasi menggunakan Recall@5, MRR, dan Faithfulness.
+Similarity Threshold 0.7 merupakan konfigurasi awal dan akan divalidasi melalui proses Retrieval Evaluation.
+
+### 2.3 LLM : Qwen3-8B-Instruct
+
+Acuan Teknis: 
+1. Target latency <3 detik
+2. Dokumen berbahasa Indonesia
+3. Query didominasi tanya jawab HR
+4. Menggunakan RAG sehingga reasoning kompleks bukan kebutuhan utama
+5. Mendukung tool calling
+6. Deployment lokal
+
+Justifikasi:
+1. Mendukung tool calling
+2. Mendukung deployment on-premises
+3. Mendukung Bahasa Indonesia dengan baik.
+4. Ukuran model seimbang antara kualitas jawaban dan latensi
+5. Belum butuh reasoning yang kuat karena pakai RAG
+6. Mendukung context window 32K.
+7. Mendukung inferensi secara lokal sehingga sesuai dengan batasan deployment.
+
+Note: project ini akan di diimplementasikan menggunakan provider api yang support model tersebut untuk kebutuhan demo.
+
+---
+
+## 3. Evaluasi
+
+### 3.1 Retrieval Evaluation
+
+1. Recall@5 ≥ 90%
+   Mengukur kemampuan sistem menemukan dokumen yang relevan terhadap pertanyaan pengguna.
+
+2. Precision@5 ≥ 80%
+   Mengukur proporsi dokumen hasil retrieval yang benar-benar relevan.
+
+3. Mean Reciprocal Rank (MRR)
+   Mengukur seberapa tinggi posisi dokumen relevan pertama pada hasil retrieval.
+
+4. Normalized Discounted Cumulative Gain (NDCG)
+   Mengukur kualitas urutan hasil retrieval berdasarkan tingkat relevansi setiap dokumen.
+
+
+### 3.2 Generation Evaluation
+
+1. Faithfulness ≥ 90%
+   Mengukur apakah jawaban sepenuhnya didukung oleh context yang diberikan tanpa menghasilkan halusinasi.
+
+2. Answer Relevancy ≥ 85%
+   Mengukur sejauh mana jawaban menjawab pertanyaan pengguna.
+
+3. Context Precision ≥ 80%
+   Mengukur proporsi context yang benar-benar relevan terhadap jawaban.
+
+4. Context Recall ≥ 90%
+   Mengukur apakah context yang diberikan sudah cukup untuk menghasilkan jawaban yang benar.
+
+
+### 3.3 Tool Calling Evaluation
+
+1. Tool Selection Accuracy ≥ 95%
+   Mengukur apakah tool hanya dipanggil ketika memang diperlukan.
+
+2. False Tool Invocation ≤ 5%
+   Mengukur seberapa sering sistem memanggil tool yang sebenarnya tidak diperlukan.
+
+3. Tool Parameter Accuracy = 100%
+   Mengukur apakah parameter yang dikirim ke tool selalu benar.
+
+4. Tool Response Integration ≥ 90%
+   Mengukur apakah hasil tool berhasil digabungkan ke dalam jawaban akhir dengan benar.
+
+
+### 3.4 Performance Evaluation
+
+1. End-to-End Latency ≤ 3 detik
+   Mengukur waktu dari pengguna mengirim pertanyaan hingga jawaban diterima.
+
+2. Retrieval Latency ≤ 300 ms
+   Mengukur waktu semantic retrieval dari vector database.
+
+3. MCP Tool Latency ≤ 300 ms
+   Mengukur waktu eksekusi tool pada MCP Server.
+
+4. LLM Inference Latency ≤ 2 detik
+   Mengukur waktu yang dibutuhkan LLM untuk menghasilkan jawaban.
