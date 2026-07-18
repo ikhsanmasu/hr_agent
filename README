@@ -18,7 +18,7 @@ Asumsi:
 4. +/- 3000-6000 total query perhari
 5. Average Trafik 6 - 12 RPM
 6. Peak Trafik 30-60 RPM
-7. Target latency <3s
+7. Target latency <60s untuk skenario single-intent (direvisi dari asumsi awal <3s, lihat catatan realita di section 3.4 Performance Evaluation)
 8. Asumsi jumlah ~100 dokumen
 9. Dokumen berbahasa indonesia
 10. Dokumen internal sensitif perlu privasi
@@ -57,7 +57,7 @@ Asumsi:
                            v
                     +-------------+
                     | Qwen3-8B    |
-                    | (OpenRouter)|
+                    | (Ollama)|
                     +------+------+
                            |
                            v
@@ -68,23 +68,31 @@ Asumsi:
 ### Alur dan Relasi Komponen
 1. Endpoint upload dokumen dan query diekspos melalui REST API dan diuji menggunakan Swagger UI.
 2. AI Agent menentukan apakah pertanyaan membutuhkan pencarian dokumen (RAG), tool (MCP), atau keduanya.
-3. RAG melakukan semantic search ke Qdrant menggunakan embedding BGE-M3.
+   Kalau satu pertanyaan mengandung beberapa intent sekaligus (misal dua topik dokumen berbeda,
+   atau dokumen + sisa cuti bareng), agent boleh memanggil beberapa tool sekaligus dalam satu
+   response (termasuk search_hr_documents lebih dari sekali dengan query berbeda-beda).
+3. RAG melakukan semantic search ke Qdrant menggunakan embedding BGE-M3, lalu rerank hasilnya
+   pakai LLM lokal sebelum dimasukkan ke context (lihat 2.5 Reranking).
 4. MCP digunakan untuk mengambil data dinamis seperti sisa cuti.
-5. Context hasil retrieval dan output tool dikirim ke LLM untuk menghasilkan jawaban.
+5. Kalau ada beberapa hasil search_hr_documents dalam satu turn, hasilnya digabung dan
+   di-dedupe (berdasarkan filename+text) sebelum dipakai sebagai citation akhir.
+6. Context hasil retrieval dan output tool dikirim ke LLM untuk menghasilkan jawaban.
 
 ### Agent Decision Flow
 User Question
       |
       v
-Perlu Dokumen?
+Perlu Dokumen? (bisa lebih dari 1 topik)
    |        |
   Ya      Tidak
    |         |
-Retrieve     |
+Retrieve (1x per topik)
+   |         |
+   -> Rerank |
    |         |
    +---------+
        |
-Perlu Tool?
+Perlu Tool Lain? (mis. cek cuti)
    |       |
   Ya     Tidak
    |        |
@@ -92,9 +100,14 @@ Call MCP    |
    |        |
    +--------+
        |
+Gabung + Dedupe Sources
+       |
  Generate Answer
        |
     Response
+
+Catatan: langkah "Retrieve" dan "Call MCP" bisa terjadi dalam satu putaran yang sama
+(agent memanggil beberapa tool sekaligus), bukan cuma satu tool per putaran.
 
 ### Justifikasi Arsitektur
 Arsitektur single-agent dipilih karena workflow hanya terdiri dari semantic retrieval, tool calling, dan response generation sehingga belum memerlukan multi-agent orchestration ataupun reasoning yang kompleks.Kompleks reasoning diperlukan ketika workflow membutuhkan beberapa langkah pengambilan keputusan, penggunaan banyak tool, atau koordinasi antar sumber data
@@ -110,7 +123,7 @@ Acuan Spesifikasi:
 1. Estimasi dokumen ±200 halaman/dokumen
 2. Dokumen berupa PDF dan Markdown
 3. Dokumen didominasi teks naratif (kebijakan, SOP, FAQ)
-4. Menggunakan RAG dengan target latency <3 detik
+4. Menggunakan RAG dengan target latency <60 detik
 5. Estimasi total 20.000–40.000 chunk
 
 Justifikasi:
@@ -144,7 +157,7 @@ Justifikasi:
 
 Note: berdasarkan jenis dokumen (Kebijakan HR, SOP, FAQ karyawan) di asumsikan belum di perlukan teknik hibrid dengan keyword search karena tidak ada informasi yang perlu spesifik keyword untuk di query.
 
-### 2.4. Top K implemetation: Top-K Retrieval (Maximum 5 Candidate Chunks) dengan Similarity Threshold 0.7 (Initial Configuration).
+### 2.4. Top K implemetation: Top-K Retrieval (Maximum 5 Candidate Chunks) dengan Similarity Threshold 0.3 (Initial Configuration).
 Acuan Teknis: 
 1. Max Model context yang di gunakan adalah 32K tokens (Qwen3-8B-Instruct).
 2. Asumsi System Prompt 400 tokens.
@@ -171,14 +184,47 @@ Final Answer                  =    500 token
 ------------------------------------------------
 Remaining Context             = 22.700 token
 
-Asumsi 1 chunk yang di retrieval ~ 800-1000 token maka di dapat max chunk yang bisa di jadikan konteks sekitar max 22 chunk. 
+Asumsi 1 chunk yang di retrieval ~ 800-1000 token maka di dapat max chunk yang bisa di jadikan konteks sekitar max 22 chunk.
 Namun konfigurasi awal menggunakan Top-K = 5 agar context tetap relevan, mengurangi context dilution, dan menjaga latency inferensi. Nilai Top-K akan dievaluasi menggunakan Recall@5, MRR, dan Faithfulness.
-Similarity Threshold 0.7 merupakan konfigurasi awal dan akan divalidasi melalui proses Retrieval Evaluation.
+
+Similarity Threshold awalnya di-set 0.7, tapi dari observasi retrieval nyata (lihat log testing),
+skor cosine similarity BGE-M3 (via Ollama) untuk chunk yang BENAR-BENAR relevan ternyata
+biasanya ada di kisaran 0.5-0.65, bukan mendekati 0.7-1.0 seperti asumsi awal -- threshold 0.7
+kebanyakan malah gak meloloskan apa-apa (false negative). Threshold sempat diturunkan ke 0.5,
+lalu diturunkan lagi ke **0.3** setelah retrieval jadi 2 tahap (lihat 2.5 Reranking):
+1. Threshold vector search sekarang cukup jadi filter kasar biar candidate pool gak kosong /
+   kelewat sempit -- penyaringan presisi (relevan atau enggak) dilakukan LLM rerank di tahap
+   kedua, bukan lagi tugas threshold sendirian.
+2. Risiko false negative (dokumen relevan ke-skip duluan sebelum sempat dinilai rerank) lebih
+   mahal daripada risiko false positive (dokumen kurang relevan ikut masuk candidate pool tapi
+   nanti disaring rerank) -- jadi threshold rendah + rerank lebih aman dibanding threshold
+   tinggi tanpa rerank.
+3. Nilai 0.3 ini konfigurasi awal juga, akan divalidasi lebih lanjut lewat Retrieval Evaluation
+   (Recall@5, Precision@5) supaya gak kebablasan ngasih banyak noise ke rerank.
+
+### 2.5 Reranking
+
+Acuan Spesifikasi:
+1. User bisa bertanya multi-intent dalam satu pesan (butuh beberapa kali panggil search_hr_documents dengan query berbeda).
+2. Bi-encoder (embedding similarity) rentan false positive -- chunk yang mirip secara vektor belum tentu benar-benar paling relevan buat menjawab pertanyaan spesifik.
+3. Tidak ada infra tambahan yang mau ditambah untuk demo ini (batasan: tanpa deploy ke cloud, sesederhana mungkin).
+
+Implementasi:
+Retrieval dilakukan 2 tahap. Tahap pertama ambil RETRIEVAL_CANDIDATES (default 10) kandidat teratas dari Qdrant berdasarkan cosine similarity, difilter dengan Similarity Threshold. Tahap kedua, kalau kandidat yang lolos threshold lebih banyak dari Top-K, dilakukan rerank listwise: satu kali panggilan ke LLM lokal (Qwen3-8B, model yang sama dipakai buat generation) yang diberi pertanyaan + seluruh kandidat, lalu diminta mengurutkan index kandidat dari paling relevan. Top-K hasil rerank itu yang dipakai sebagai context final.
+
+Justifikasi:
+1. Reuse LLM lokal yang sudah di-load untuk generation -- gak perlu model/infra reranker terpisah (mis. cross-encoder khusus), sesuai batasan "tanpa deploy ke cloud" dan menjaga kesederhanaan.
+2. Satu kali panggilan LLM listwise (bukan 1 panggilan per kandidat) supaya tambahan latency tetap terkendali.
+3. Kalau kandidat yang lolos threshold sudah <= Top-K, rerank di-skip otomatis (gak ada gunanya reorder kalau semua bakal dipakai) -- menghemat latency di kasus umum (query dengan sedikit dokumen relevan).
+4. Rerank juga otomatis berlaku ke tiap query RAG individual saat agent memanggil search_hr_documents beberapa kali sekaligus (multi-intent), jadi context tetap presisi walau ada beberapa sub-pertanyaan dalam satu turn.
+5. Kalau rerank gagal (LLM error/parse gagal), fallback ke urutan similarity score asli -- gak pernah bikin retrieval gagal total gara-gara rerank.
+
+Note: karena rerank lewat LLM (bukan cross-encoder khusus), ini menambah 1 round-trip LLM per query RAG yang punya kandidat > Top-K, di luar budget "Retrieval Latency" di section 3.4 -- magnitude-nya setara LLM Inference Latency (lihat catatan di section tersebut).
 
 ### 2.3 LLM : Qwen3-8B-Instruct
 
-Acuan Teknis: 
-1. Target latency <3 detik
+Acuan Teknis:
+1. Target latency <60 detik
 2. Dokumen berbahasa Indonesia
 3. Query didominasi tanya jawab HR
 4. Menggunakan RAG sehingga reasoning kompleks bukan kebutuhan utama
@@ -194,7 +240,9 @@ Justifikasi:
 6. Mendukung context window 32K.
 7. Mendukung inferensi secara lokal sehingga sesuai dengan batasan deployment.
 
-Note: project ini akan di diimplementasikan menggunakan provider api yang support model tersebut untuk kebutuhan demo.
+Note: demo ini diimplementasikan pakai Ollama lokal (bukan provider API terkelola/GPU-backed
+seperti rencana awal). Konsekuensinya, latency inferensi yang teramati jauh lebih tinggi dari
+target <3 detik awal -- lihat catatan realita latency di section 3.4 Performance Evaluation.
 
 ---
 
@@ -247,14 +295,135 @@ Note: project ini akan di diimplementasikan menggunakan provider api yang suppor
 
 ### 3.4 Performance Evaluation
 
-1. End-to-End Latency ≤ 3 detik
-   Mengukur waktu dari pengguna mengirim pertanyaan hingga jawaban diterima.
+Catatan realita latency: target awal (<3 detik end-to-end, breakdown 300ms/2 detik di bawah)
+diasumsikan pakai LLM provider API terkelola yang GPU-backed -- rencana awal sebelum project
+ini benar-benar diimplementasikan (lihat catatan di 2.3 LLM). Setelah demo jalan pakai Ollama
+lokal tanpa GPU dedicated, latency yang teramati langsung dari testing jauh lebih tinggi:
+satu kali panggilan LLM (baik tool-decision maupun generation) berkisar ~13-48 detik
+tergantung ukuran context yang dikirim. Target di bawah direvisi supaya realistis untuk
+kondisi deployment saat ini. Kalau butuh latency serendah target awal, perlu GPU dedicated,
+model yang lebih kecil/quantized, atau pindah ke hosted API provider.
 
-2. Retrieval Latency ≤ 300 ms
-   Mengukur waktu semantic retrieval dari vector database.
+1. End-to-End Latency ≤ 60 detik (single-intent) / ≤ 90 detik (multi-intent)
+   Mengukur waktu dari pengguna mengirim pertanyaan hingga jawaban diterima. Pertanyaan
+   multi-intent (lihat 2.5 Reranking) memicu lebih banyak round-trip LLM (tool-decision,
+   rerank per query RAG, generation akhir) sehingga budgetnya dilonggarkan.
 
-3. MCP Tool Latency ≤ 300 ms
-   Mengukur waktu eksekusi tool pada MCP Server.
+2. Retrieval Latency ≤ 2 detik
+   Mengukur waktu semantic retrieval dari vector database (embedding call ke Ollama + query
+   Qdrant, di luar rerank). Direvisi dari 300ms karena embedding tetap lewat network
+   round-trip ke Ollama (bukan model yang jalan in-process).
 
-4. LLM Inference Latency ≤ 2 detik
-   Mengukur waktu yang dibutuhkan LLM untuk menghasilkan jawaban.
+3. MCP Tool Latency ≤ 1 detik
+   Mengukur waktu eksekusi tool pada MCP Server. Direvisi dari 300ms karena protokol MCP
+   (streamable HTTP) butuh beberapa round-trip per panggilan (init session, call, terminate
+   session), bukan satu request-response tunggal.
+
+4. LLM Inference Latency ≤ 30 detik
+   Mengukur waktu yang dibutuhkan LLM untuk menghasilkan jawaban (baik saat memutuskan tool
+   call maupun generate jawaban akhir). Direvisi dari 2 detik berdasar observasi nyata
+   Qwen3-8B via Ollama lokal tanpa GPU dedicated.
+
+5. Rerank Latency ≤ 30 detik per panggilan (lihat 2.5 Reranking)
+   Rerank pakai 1 panggilan LLM listwise per query RAG yang kandidatnya > Top-K, jadi
+   magnitude-nya setara LLM Inference Latency di atas, di luar budget Retrieval Latency.
+   Untuk pertanyaan multi-intent yang memicu beberapa kali search_hr_documents, rerank bisa
+   terjadi berkali-kali dalam satu turn -- ini kontributor utama kenapa End-to-End Latency
+   multi-intent dilonggarkan ke 90 detik.
+
+---
+
+## 4. Cara Menjalankan
+
+### Struktur Project
+
+    hr_agent/
+    ├── api/                  # FastAPI: upload dokumen, chat, agent, RAG
+    │   ├── main.py           # endpoint API
+    │   ├── agent.py          # AI agent + tool calling
+    │   ├── rag.py            # embedding (BGE-M3) + Qdrant
+    │   ├── chunking.py       # chunking dokumen
+    │   ├── models.py         # pydantic model
+    │   ├── config.py         # konfigurasi env
+    │   └── benchmark/        # modul evaluasi RAG (terpisah dari kode chat di atas)
+    │       ├── router.py     # endpoint GET/POST /eval
+    │       ├── pipeline.py   # orkestrasi retrieve -> generate -> nilai
+    │       ├── dataset.py    # download & cache dataset open-rag-bench
+    │       ├── indexer.py    # index dokumen ke collection eval terpisah
+    │       ├── judge.py      # LLM judge (OpenRouter) buat faithfulness dkk
+    │       ├── metrics.py    # Recall@K, Precision@K, MRR, NDCG@K
+    │       └── config.py     # konfigurasi khusus modul evaluasi
+    ├── mcp_server/           # MCP server tool cek sisa cuti (data dummy)
+    ├── sample_docs/          # contoh dokumen buat demo
+    ├── cli.py                # script CLI sederhana
+    └── docker-compose.yml
+
+### Langkah
+
+1. Pastikan Ollama sudah jalan di local machine dan model berikut sudah di-pull:
+
+       ollama pull qwen3:8b
+       ollama pull bge-m3
+
+   (Opsional) Copy `.env.example` jadi `.env` kalau mau ganti nama model.
+
+2. Jalankan semua service:
+
+       docker compose up --build
+
+3. Buka Swagger UI di http://localhost:8000/docs
+
+4. Upload dokumen lewat endpoint `POST /upload`. Ada 5 sample dokumen di `sample_docs/`,
+   semuanya fokus ke topik PNS (Pegawai Negeri Sipil) supaya konsisten satu domain
+   (±138 halaman total, PDF+Markdown, semua sudah diverifikasi bisa diekstrak tanpa OCR):
+
+   | File | Sumber | Halaman |
+   |---|---|---|
+   | `uu_asn_20_2023.pdf` | UU No. 20/2023 tentang ASN (JDIH Kemenkeu) | 44 |
+   | `sop_kenaikan_pangkat_pns.pdf` | Buku Saku Kenaikan Pangkat PNS (BKPSDM/PPID Kemendagri) | 28 |
+   | `faq_cuti_pns_bkn.pdf` | Buku Saku FAQ Cuti PNS (BKN) | 25 |
+   | `peraturan_bkn_24_2017_cuti_pns.pdf` | Peraturan BKN No. 24/2017 Tata Cara Cuti PNS | 41 |
+   | `faq_mutasi_pns.md` | ditulis ulang dari info publik seputar mutasi ASN (bukan copy mentah) | - |
+
+   Semua sumber PDF resmi pemerintah (JDIH Kemenkeu, Kemendagri, BKN) -- aman dipakai
+   untuk demo, bukan dokumen internal rahasia instansi tertentu.
+
+5. Tanya lewat endpoint `POST /chat`, contoh:
+
+       {"question": "Berapa hari cuti tahunan karyawan?"}
+       {"question": "Berapa sisa cuti saya?", "employee_id": "EMP001"}
+
+   Employee ID dummy yang tersedia di MCP server: EMP001, EMP002, EMP003.
+
+6. (Opsional) Chat lewat CLI:
+
+       pip install requests
+       python cli.py
+
+### Evaluasi RAG (endpoint /eval)
+
+Modul terpisah (`api/benchmark/`) buat benchmark kualitas RAG (retrieval + generation)
+pakai dataset publik [open-rag-bench](https://github.com/vectara/open-rag-bench) (Vectara,
+subset arXiv, query bertipe "text" saja sesuai batasan project).
+
+1. Isi `OPENROUTER_API_KEY` di `.env` (dipakai LLM judge buat menilai faithfulness dkk,
+   sengaja pakai provider terpisah dari LLM utama biar penilaiannya independen).
+
+2. Saat container `api` start, sebagian dokumen dataset otomatis di-download dan
+   di-index ke collection Qdrant khusus (`dokumen_eval_benchmark`, terpisah dari
+   collection produksi `dokumen_hr`) di background.
+
+3. Cek status indexing: `GET /eval/status`
+
+4. Jalankan benchmark: `POST /eval/run` (form field `sample_size`, `top_k`).
+   Kalau dokumennya belum ke-index, endpoint ini akan index dulu (bisa beberapa menit
+   tergantung koneksi). Response berisi:
+   - `summary` — rata-rata Recall@K, Precision@K, MRR, NDCG@K (retrieval) dan
+     Faithfulness, Answer Relevancy, Context Precision, Context Recall (generation),
+     plus status lolos/tidak terhadap target di README section 3.
+   - `details` — hasil per-query (pertanyaan, jawaban referensi vs jawaban model,
+     dokumen yang diambil, skor tiap metrik, alasan judge).
+
+Catatan: karena dataset ini dari domain arXiv (bukan dokumen HR), endpoint ini menguji
+kualitas infrastruktur RAG (embedding + retrieval + generation) secara umum, bukan
+akurasi jawaban HR yang sesungguhnya.

@@ -1,2 +1,10 @@
 .env
 /.venv
+venv/
+__pycache__/
+*.pyc
+
+# dataset benchmark evaluasi (didownload otomatis, lumayan besar, gak perlu di-commit)
+api/benchmark/data/
+.claude
+sample_docs/
